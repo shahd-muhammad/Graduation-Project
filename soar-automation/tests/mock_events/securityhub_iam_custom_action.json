@@ -1,0 +1,20 @@
+{
+  "version": "0", "id": "evt-iam-0003", "detail-type": "Security Hub Findings - Custom Action",
+  "source": "aws.securityhub", "account": "111122223333", "region": "us-east-1",
+  "resources": ["arn:aws:securityhub:us-east-1:111122223333:action/custom/SoarContainIam"],
+  "detail": {
+    "actionName": "SOAR Contain IAM", "actionDescription": "Contain IAM principal via SOAR",
+    "findings": [
+      {
+        "Id": "arn:aws:guardduty:us-east-1:111122223333:detector/abc/finding/iam-0003",
+        "ProductArn": "arn:aws:securityhub:us-east-1::product/aws/guardduty",
+        "Types": ["TTPs/Credential Access/CredentialAccess:IAMUser-AnomalousBehavior"],
+        "Severity": { "Normalized": 20 },
+        "Resources": [
+          { "Type": "AwsIamAccessKey", "Id": "AKIAIOSFODNN7EXAMPLE",
+            "Details": { "AwsIamAccessKey": { "PrincipalName": "test-leaked-user", "PrincipalType": "IAMUser", "AccessKeyId": "AKIAIOSFODNN7EXAMPLE" } } }
+        ]
+      }
+    ]
+  }
+}

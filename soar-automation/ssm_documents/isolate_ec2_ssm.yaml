@@ -1,0 +1,72 @@
+description: >-
+  SOAR runbook - isolate a compromised EC2 instance. Replaces the security
+  groups of EVERY network interface with the quarantine SG, then tags the
+  instance (status, incident id, timestamp).
+schemaVersion: '0.3'
+assumeRole: '{{ AutomationAssumeRole }}'
+parameters:
+  AutomationAssumeRole:
+    type: String
+    description: (Required) ARN of the IAM role that SSM Automation assumes (soar-ssm-automation-role).
+  InstanceId:
+    type: String
+    description: (Required) ID of the compromised EC2 instance.
+    allowedPattern: '^i-[a-z0-9]{8,17}$'
+  QuarantineSecurityGroupId:
+    type: String
+    description: (Required) ID of the quarantine security group in the instance's VPC.
+    allowedPattern: '^sg-[a-z0-9]{8,17}$'
+  IncidentId:
+    type: String
+    description: (Optional) Finding / incident identifier for traceability.
+    default: manual-trigger
+mainSteps:
+  - name: IsolateAllNetworkInterfaces
+    action: aws:executeScript
+    timeoutSeconds: 120
+    onFailure: Abort
+    nextStep: TagIsolatedInstance
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        InstanceId: '{{ InstanceId }}'
+        QuarantineSecurityGroupId: '{{ QuarantineSecurityGroupId }}'
+      Script: |-
+        import boto3
+
+        def handler(events, context):
+            ec2 = boto3.client("ec2")
+            instance_id = events["InstanceId"]
+            quarantine_sg = events["QuarantineSecurityGroupId"]
+            reservations = ec2.describe_instances(InstanceIds=[instance_id])["Reservations"]
+            instance = reservations[0]["Instances"][0]
+            isolated = []
+            for eni in instance.get("NetworkInterfaces", []):
+                eni_id = eni["NetworkInterfaceId"]
+                ec2.modify_network_interface_attribute(
+                    NetworkInterfaceId=eni_id, Groups=[quarantine_sg]
+                )
+                isolated.append(eni_id)
+            if not isolated:
+                raise RuntimeError("Instance has no network interfaces to isolate")
+            return {"IsolatedInterfaces": isolated}
+    outputs:
+      - Name: IsolatedInterfaces
+        Selector: $.Payload.IsolatedInterfaces
+        Type: StringList
+  - name: TagIsolatedInstance
+    action: aws:executeAwsApi
+    isEnd: true
+    inputs:
+      Service: ec2
+      Api: CreateTags
+      Resources:
+        - '{{ InstanceId }}'
+      Tags:
+        - Key: IncidentStatus
+          Value: Isolated
+        - Key: IncidentId
+          Value: '{{ IncidentId }}'
+        - Key: IsolatedAt
+          Value: '{{ global:DATE_TIME }}'

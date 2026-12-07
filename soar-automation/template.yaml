@@ -1,0 +1,470 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  SOAR automation - EC2 isolation + IAM containment (least-privilege roles,
+  alerts, DLQ, alarms). Deploy with: sam build && sam deploy --guided --capabilities CAPABILITY_NAMED_IAM
+  Prerequisite: create the SSM document first (see DEPLOY steps in the change report).
+
+Parameters:
+  QuarantineVpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC where the Quarantine-Isolation-SG is pre-created.
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: E-mail for SOAR alerts (leave empty to skip the subscription).
+  DryRun:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'true = log/notify only, change nothing. Set to false after you validated the alerts.'
+  IamResponseMode:
+    Type: String
+    Default: contain
+    AllowedValues: [contain, rotate]
+  AllowCreateQuarantineSG:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Allow the Lambda to create the quarantine SG in other VPCs (needs extra EC2 permissions).
+  BreakGlassUserName:
+    Type: String
+    Default: break-glass-admin
+    Description: IAM user the automation must NEVER touch (enforced by an explicit IAM Deny).
+  RequiredTagKey:
+    Type: String
+    Default: ''
+  RequiredTagValue:
+    Type: String
+    Default: ''
+  Ec2CustomActionArn:
+    Type: String
+    Default: ''
+    Description: Optional ARN of the Security Hub custom action that triggers EC2 isolation.
+  IamCustomActionArn:
+    Type: String
+    Default: ''
+    Description: Optional ARN of the Security Hub custom action that triggers IAM containment.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+  CanCreateQuarantineSG: !Equals [!Ref AllowCreateQuarantineSG, 'true']
+  IsRotateMode: !Equals [!Ref IamResponseMode, 'rotate']
+  HasEc2CustomAction: !Not [!Equals [!Ref Ec2CustomActionArn, '']]
+  HasIamCustomAction: !Not [!Equals [!Ref IamCustomActionArn, '']]
+
+Resources:
+  # ------------------------------------------------------------ alerting / failure handling
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: soar-alerts
+      DisplayName: SOAR Alerts
+
+  AlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  FailedEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: soar-failed-events
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  # ------------------------------------------------------------ network
+  QuarantineSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: Quarantine-Isolation-SG
+      GroupDescription: SOAR Quarantine SG - blocks all inbound and outbound traffic
+      VpcId: !Ref QuarantineVpcId
+      # No ingress rules. CloudFormation cannot create a rule-less egress list, so the only
+      # egress rule points to loopback, which is effectively "no egress".
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: Loopback only - effectively no egress
+      Tags:
+        - Key: ManagedBy
+          Value: SOAR-Automation
+
+  # ------------------------------------------------------------ roles
+  SsmAutomationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: soar-ssm-automation-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ssm.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref 'AWS::AccountId' }
+      Policies:
+        - PolicyName: IsolateInstances
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeNetworkInterfaces]
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:ModifyNetworkInterfaceAttribute
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+
+  Ec2LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: soar-ec2-isolation-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: Ec2Isolation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeSecurityGroups]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ec2:CreateTags, ec2:DeleteTags]
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+              - Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*
+              - Effect: Allow
+                Action: ssm:StartAutomationExecution
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-definition/SOAR-Isolate-EC2-Instance:*
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SsmAutomationRole.Arn
+                Condition:
+                  StringEquals: { 'iam:PassedToService': ssm.amazonaws.com }
+              - Effect: Allow
+                Action: securityhub:BatchUpdateFindings
+                Resource: '*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertsTopic
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt FailedEventsQueue.Arn
+              - !If
+                - CanCreateQuarantineSG
+                - Effect: Allow
+                  Action:
+                    - ec2:CreateSecurityGroup
+                    - ec2:RevokeSecurityGroupEgress
+                    - ec2:CreateTags
+                  Resource: '*'
+                - !Ref 'AWS::NoValue'
+
+  IamLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: soar-iam-containment-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: IamContainment
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [iam:ListAccessKeys, iam:ListUserTags, iam:UpdateAccessKey, iam:TagUser]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*
+              - Effect: Allow
+                Action: iam:AttachUserPolicy
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*
+                Condition:
+                  ArnEquals: { 'iam:PolicyARN': !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSDenyAll' }
+              - Effect: Allow
+                Action: [iam:ListRoleTags, iam:PutRolePolicy, iam:TagRole]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*
+              # Guardrail enforced by IAM itself (not only by the code): never touch these principals.
+              - Effect: Deny
+                Action:
+                  - iam:UpdateAccessKey
+                  - iam:CreateAccessKey
+                  - iam:TagUser
+                  - iam:AttachUserPolicy
+                  - iam:PutRolePolicy
+                  - iam:TagRole
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${BreakGlassUserName}
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/soar-ec2-isolation-role
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/soar-iam-containment-role
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/soar-ssm-automation-role
+              - Effect: Allow
+                Action: securityhub:BatchUpdateFindings
+                Resource: '*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertsTopic
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt FailedEventsQueue.Arn
+              - !If
+                - IsRotateMode
+                - Effect: Allow
+                  Action: iam:CreateAccessKey
+                  Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*
+                - !Ref 'AWS::NoValue'
+              - !If
+                - IsRotateMode
+                - Effect: Allow
+                  Action: [secretsmanager:CreateSecret, secretsmanager:PutSecretValue, secretsmanager:TagResource]
+                  Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:soar/rotated-keys/*
+                - !Ref 'AWS::NoValue'
+
+  # ------------------------------------------------------------ functions
+  Ec2IsolationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: soar-ec2-isolation
+      CodeUri: lambdas/ec2_isolation/
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.12
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt Ec2LambdaRole.Arn
+      Environment:
+        Variables:
+          SSM_DOCUMENT_NAME: SOAR-Isolate-EC2-Instance
+          AUTOMATION_ASSUME_ROLE_ARN: !GetAtt SsmAutomationRole.Arn
+          QUARANTINE_SG_NAME: Quarantine-Isolation-SG
+          REQUIRED_TAG_KEY: !Ref RequiredTagKey
+          REQUIRED_TAG_VALUE: !Ref RequiredTagValue
+          DRY_RUN: !Ref DryRun
+          MIN_SEVERITY: '7'
+          TAKE_SNAPSHOTS: 'true'
+          ALLOW_CREATE_QUARANTINE_SG: !Ref AllowCreateQuarantineSG
+          SNS_TOPIC_ARN: !Ref AlertsTopic
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2
+        MaximumEventAgeInSeconds: 3600
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt FailedEventsQueue.Arn
+
+  IamContainmentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: soar-iam-containment
+      CodeUri: lambdas/iam_key_rotation/
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.12
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt IamLambdaRole.Arn
+      Environment:
+        Variables:
+          PROTECTED_USERS: !Sub '${BreakGlassUserName},root'
+          PROTECTED_ROLES: soar-ec2-isolation-role,soar-iam-containment-role,soar-ssm-automation-role
+          RESPONSE_MODE: !Ref IamResponseMode
+          DRY_RUN: !Ref DryRun
+          MIN_SEVERITY: '5'
+          SECRET_PREFIX: soar/rotated-keys
+          SNS_TOPIC_ARN: !Ref AlertsTopic
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2
+        MaximumEventAgeInSeconds: 3600
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt FailedEventsQueue.Arn
+
+  Ec2LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/soar-ec2-isolation
+      RetentionInDays: 90
+
+  IamLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/soar-iam-containment
+      RetentionInDays: 90
+
+  # ------------------------------------------------------------ EventBridge rules (mirror eventbridge_rules/*.json)
+  Ec2GuardDutyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: soar-ec2-guardduty
+      State: ENABLED
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          type:
+            - prefix: 'UnauthorizedAccess:EC2/'
+            - prefix: 'Backdoor:EC2/'
+            - prefix: 'CryptoCurrency:EC2/'
+            - prefix: 'Trojan:EC2/'
+            - prefix: 'Impact:EC2/'
+          severity:
+            - numeric: ['>=', 7]
+      Targets:
+        - Id: Ec2IsolationLambda
+          Arn: !GetAtt Ec2IsolationFunction.Arn
+
+  Ec2GuardDutyRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Ec2IsolationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Ec2GuardDutyRule.Arn
+
+  IamGuardDutyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: soar-iam-guardduty
+      State: ENABLED
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          type:
+            - prefix: 'UnauthorizedAccess:IAMUser/'
+            - prefix: 'CredentialAccess:IAMUser/'
+            - prefix: 'Persistence:IAMUser/'
+            - prefix: 'Stealth:IAMUser/'
+            - prefix: 'PrivilegeEscalation:IAMUser/'
+            - prefix: 'Exfiltration:IAMUser/'
+            - prefix: 'DefenseEvasion:IAMUser/'
+          severity:
+            - numeric: ['>=', 5]
+      Targets:
+        - Id: IamContainmentLambda
+          Arn: !GetAtt IamContainmentFunction.Arn
+
+  IamGuardDutyRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IamContainmentFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt IamGuardDutyRule.Arn
+
+  Ec2CustomActionRule:
+    Type: AWS::Events::Rule
+    Condition: HasEc2CustomAction
+    Properties:
+      Name: soar-ec2-securityhub-action
+      State: ENABLED
+      EventPattern:
+        source: [aws.securityhub]
+        detail-type: [Security Hub Findings - Custom Action]
+        resources: [!Ref Ec2CustomActionArn]
+      Targets:
+        - Id: Ec2IsolationLambda
+          Arn: !GetAtt Ec2IsolationFunction.Arn
+
+  Ec2CustomActionRulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasEc2CustomAction
+    Properties:
+      FunctionName: !Ref Ec2IsolationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Ec2CustomActionRule.Arn
+
+  IamCustomActionRule:
+    Type: AWS::Events::Rule
+    Condition: HasIamCustomAction
+    Properties:
+      Name: soar-iam-securityhub-action
+      State: ENABLED
+      EventPattern:
+        source: [aws.securityhub]
+        detail-type: [Security Hub Findings - Custom Action]
+        resources: [!Ref IamCustomActionArn]
+      Targets:
+        - Id: IamContainmentLambda
+          Arn: !GetAtt IamContainmentFunction.Arn
+
+  IamCustomActionRulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasIamCustomAction
+    Properties:
+      FunctionName: !Ref IamContainmentFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt IamCustomActionRule.Arn
+
+  # ------------------------------------------------------------ alarms
+  Ec2ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: soar-ec2-isolation-errors
+      AlarmDescription: The EC2 isolation Lambda failed - a compromised instance may NOT be isolated.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Ec2IsolationFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  IamErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: soar-iam-containment-errors
+      AlarmDescription: The IAM containment Lambda failed - a compromised credential may still be active.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref IamContainmentFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+Outputs:
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+  FailedEventsQueueUrl:
+    Value: !Ref FailedEventsQueue
+  QuarantineSecurityGroupId:
+    Value: !Ref QuarantineSecurityGroup
+  SsmAutomationRoleArn:
+    Value: !GetAtt SsmAutomationRole.Arn

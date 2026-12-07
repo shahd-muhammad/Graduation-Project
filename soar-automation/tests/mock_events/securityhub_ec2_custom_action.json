@@ -1,0 +1,17 @@
+{
+  "version": "0", "id": "evt-ec2-0003", "detail-type": "Security Hub Findings - Custom Action",
+  "source": "aws.securityhub", "account": "111122223333", "region": "us-east-1",
+  "resources": ["arn:aws:securityhub:us-east-1:111122223333:action/custom/SoarIsolateEc2"],
+  "detail": {
+    "actionName": "SOAR Isolate EC2", "actionDescription": "Isolate EC2 via SOAR",
+    "findings": [
+      {
+        "Id": "arn:aws:guardduty:us-east-1:111122223333:detector/abc/finding/ec2-0003",
+        "ProductArn": "arn:aws:securityhub:us-east-1::product/aws/guardduty",
+        "Types": ["TTPs/Command and Control/Backdoor:EC2-C&CActivity.B!DNS"],
+        "Severity": { "Normalized": 20 },
+        "Resources": [ { "Type": "AwsEc2Instance", "Id": "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc123def4567890" } ]
+      }
+    ]
+  }
+}

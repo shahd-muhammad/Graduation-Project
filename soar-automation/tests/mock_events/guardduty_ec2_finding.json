@@ -1,0 +1,9 @@
+{
+  "version": "0", "id": "evt-ec2-0001", "detail-type": "GuardDuty Finding", "source": "aws.guardduty",
+  "account": "111122223333", "region": "us-east-1",
+  "detail": {
+    "schemaVersion": "2.0", "accountId": "111122223333", "region": "us-east-1",
+    "id": "gd-finding-ec2-0001", "type": "Backdoor:EC2/C&CActivity.B!DNS", "severity": 8,
+    "resource": { "resourceType": "Instance", "instanceDetails": { "instanceId": "i-0abc123def4567890" } }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "version": "0", "id": "evt-ec2-0002", "detail-type": "GuardDuty Finding", "source": "aws.guardduty",
+  "account": "111122223333", "region": "us-east-1",
+  "detail": {
+    "id": "gd-finding-ec2-0002", "type": "UnauthorizedAccess:EC2/SSHBruteForce", "severity": 2,
+    "resource": { "resourceType": "Instance", "instanceDetails": { "instanceId": "i-0abc123def4567890" } }
+  }
+}

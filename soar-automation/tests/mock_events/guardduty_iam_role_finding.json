@@ -1,0 +1,11 @@
+{
+  "version": "0", "id": "evt-iam-0002", "detail-type": "GuardDuty Finding", "source": "aws.guardduty",
+  "account": "111122223333", "region": "us-east-1",
+  "detail": {
+    "id": "gd-finding-iam-0002", "type": "UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration.OutsideAWS", "severity": 8,
+    "resource": {
+      "resourceType": "AccessKey",
+      "accessKeyDetails": { "accessKeyId": "ASIAEXAMPLE", "principalId": "AROAEXAMPLE:i-0abc", "userType": "AssumedRole", "userName": "app-role" }
+    }
+  }
+}

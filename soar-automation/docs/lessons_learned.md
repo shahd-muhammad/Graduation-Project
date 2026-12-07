@@ -1,0 +1,7 @@
+# Lessons Learned — SOAR & Response Automation
+
+1. **Key Deactivation Alone Does Not Stop Active Sessions:** Deactivating an IAM access key does not invalidate active AWS Console sessions or temporary STS credentials. Attaching `AWSDenyAll` and revoking `AssumedRole` sessions via `aws:TokenIssueTime` provides immediate containment.
+2. **Isolate All ENIs & Revoke Default Egress:** `ModifyInstanceAttribute` only updates the primary ENI, and new Security Groups allow all outbound traffic by default. Isolating all attached network interfaces and revoking default egress ensures true bidirectional containment.
+3. **Forensics Before & After Containment:** Capturing EBS snapshots and keeping compromised IAM keys `Inactive` (rather than deleting them) preserves forensic evidence without blocking rapid containment.
+4. **IAM-Level Guardrails & Safe Defaults:** Enforcing explicit `Deny` rules on `break-glass` accounts in `template.yaml` (not just in Python code) and defaulting to `DryRun=true` prevents accidental lockouts or production outages.
+5. **Idempotency, Rollback & Offline Verification:** Using an `Isolating` lock tag with automatic rollback on SSM failure, handling SG creation race conditions, and maintaining 34 `unittest.mock` tests eliminated team bottlenecks and caught edge cases early.
